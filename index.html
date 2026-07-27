@@ -238,6 +238,9 @@
   .data-btns button{flex:1;padding:11px;border-radius:12px;font-weight:700;font-size:14px;
     background:var(--surface-2);border:1.5px solid var(--line);color:var(--ink-soft)}
   .data-btns button:active{transform:scale(.97)}
+  .fresh-btn{width:100%;padding:12px;border-radius:12px;font-weight:700;font-size:14px;
+    color:var(--danger);background:transparent;border:1.5px solid var(--danger)}
+  .fresh-btn:active{transform:scale(.98)}
 
   /* ---------- Appearance / theme toggle ---------- */
   .theme-seg{display:flex;gap:10px}
@@ -363,6 +366,7 @@
   }
   .seg button .ic{font-size:19px}
   .seg button.active{border-color:var(--violet);background:var(--violet-soft);color:var(--violet);box-shadow:inset 0 0 0 1px var(--violet)}
+  .seg.nums button{padding:12px 2px;font-family:var(--mono);font-size:14px}
   .cond{display:none} .cond.show{display:block}
   .time-set{width:100%;padding:13px 14px;border:1.5px solid var(--line);border-radius:13px;font-size:16px;background:var(--surface-2)}
   .time-set:focus{border-color:var(--violet);outline:none;background:var(--surface)}
@@ -515,8 +519,19 @@ function last7(habit, endStr){
   return out;
 }
 /* ---------- Puzzle reveal (streak-bound, goal-agnostic) ---------- */
-const PUZZLE_TILES = 30;
+const PUZZLE_LENGTHS = [30,45,60,75,90];
 const prevPuzzleCounts = new Map();   // habit id -> tile count at last render (for reveal animation)
+function puzzleLen(h){ return PUZZLE_LENGTHS.includes(h.puzzleLen) ? h.puzzleLen : 30; }
+// Grid whose tiles come closest to square inside the 16:10 panel.
+function gridFor(n){
+  let best={cols:n,rows:1}, bestErr=Infinity;
+  for(let c=1;c<=n;c++){
+    if(n%c) continue;
+    const r=n/c, err=Math.abs(Math.log(1.6*r/c));
+    if(err<bestErr){ bestErr=err; best={cols:c,rows:r}; }
+  }
+  return best;
+}
 
 // "Showed up" rule: any activity counts, minimum goals are ignored on purpose.
 function didAnything(habit, dayStr){
@@ -528,41 +543,45 @@ function didAnything(habit, dayStr){
 }
 function puzzleStreak(habit, endStr){
   const start = habit.puzzleStart ? parseD(habit.puzzleStart) : null;
+  const cap = puzzleLen(habit);
   let count=0, d=parseD(endStr);
   if(!didAnything(habit, dstr(d))) d=addDays(d,-1);   // same grace as streakFor
-  while(count<PUZZLE_TILES && didAnything(habit, dstr(d)) && (!start || d>=start)){ count++; d=addDays(d,-1); }
+  while(count<cap && didAnything(habit, dstr(d)) && (!start || d>=start)){ count++; d=addDays(d,-1); }
   return count;
 }
 // Stable scattered reveal order, seeded from the habit id.
-function tileOrder(id){
+function tileOrder(id, n){
   let h=2166136261;
   for(let i=0;i<id.length;i++){ h^=id.charCodeAt(i); h=Math.imul(h,16777619); }
   h=h>>>0;
   const rnd=()=>{ h+=0x6D2B79F5; let t=Math.imul(h^(h>>>15), 1|h);
     t^=t+Math.imul(t^(t>>>7), 61|t); return ((t^(t>>>14))>>>0)/4294967296; };
-  const a=[...Array(PUZZLE_TILES).keys()];
+  const a=[...Array(n).keys()];
   for(let i=a.length-1;i>0;i--){ const j=Math.floor(rnd()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; }
   return a;
 }
 function puzzlePanel(h, dayStr){
+  const n = puzzleLen(h);
+  const {cols,rows} = gridFor(n);
   const done = !!h.puzzleDone;
-  const count = done ? PUZZLE_TILES : puzzleStreak(h, dayStr);
-  const order = tileOrder(h.id);
+  const count = done ? n : puzzleStreak(h, dayStr);
+  const order = tileOrder(h.id, n);
   const revealed = new Set(order.slice(0,count));
   const prev = prevPuzzleCounts.get(h.id);
   const freshIdx = (!done && prev!==undefined && count===prev+1) ? order[count-1] : -1;
   prevPuzzleCounts.set(h.id, count);
   let cells="";
-  for(let i=0;i<PUZZLE_TILES;i++){
+  for(let i=0;i<n;i++){
     const isFresh = i===freshIdx;
-    const alt = (Math.floor(i/6)+(i%6))%2===1 ? "alt" : "";
+    const alt = (Math.floor(i/cols)+(i%cols))%2===1 ? "alt" : "";
     cells+=`<i class="pz-c ${alt} ${(!isFresh && revealed.has(i))?"open":""}" ${isFresh?'data-pz-new="1"':""}></i>`;
   }
   const chip = done
     ? `<span class="pz-chip done">✓ Complete</span>`
-    : `<span class="pz-chip">${count} / ${PUZZLE_TILES}</span>`;
+    : `<span class="pz-chip">${count} / ${n}</span>`;
+  const gridStyle = `grid-template-columns:repeat(${cols},1fr);grid-template-rows:repeat(${rows},1fr)`;
   return `<div class="pz"><img src="${h.image}" alt="">
-    ${done?"":`<div class="pz-grid">${cells}</div>`}${chip}</div>`;
+    ${done?"":`<div class="pz-grid" style="${gridStyle}">${cells}</div>`}${chip}</div>`;
 }
 
 function minutesToClock(min){
@@ -657,14 +676,19 @@ function renderToday(){
 
   screenEl.innerHTML = html;
 
-  // open a freshly earned puzzle tile with a transition
+  // open a freshly earned puzzle tile with a transition. The forced reflow gives
+  // the transition a starting point; the timeout covers throttled frames.
   const freshTile = screenEl.querySelector("[data-pz-new]");
-  if(freshTile) requestAnimationFrame(()=>requestAnimationFrame(()=>freshTile.classList.add("open")));
+  if(freshTile){
+    void freshTile.offsetWidth;
+    requestAnimationFrame(()=>freshTile.classList.add("open"));
+    setTimeout(()=>freshTile.classList.add("open"), 60);
+  }
 
   // puzzle completion locks in: a later broken streak can't undo a finished picture
   let puzzleJustDone = false;
   state.habits.forEach(h=>{
-    if(h.image && !h.puzzleDone && puzzleStreak(h, dayStr)>=PUZZLE_TILES){ h.puzzleDone=dayStr; puzzleJustDone=true; }
+    if(h.image && !h.puzzleDone && puzzleStreak(h, dayStr)>=puzzleLen(h)){ h.puzzleDone=dayStr; puzzleJustDone=true; }
   });
   if(puzzleJustDone){
     persist();
@@ -927,6 +951,7 @@ function renderHabits(){
       let tag = meta.label;
       if(h.type==="minutes" && h.goalMin) tag += ` · goal ${minutesToClock(h.goalMin)}`;
       if(h.type==="time" && h.targetTime) tag += ` · by ${fmtTime12(h.targetTime)}`;
+      if(h.image) tag += ` · puzzle ${puzzleLen(h)}d`;
       html += `<div class="manage-item">
         ${thumbFor(h)}
         <div class="mi-body">
@@ -964,6 +989,12 @@ function renderHabits(){
     </div>
   </div>`;
 
+  html += `<div class="datacard">
+    <h2>Fresh start</h2>
+    <p>Wipe every streak, log, and puzzle back to zero while keeping your habits and their pictures. For when travel or life breaks the chain and you'd rather begin anew than stare at the wreckage.</p>
+    <button class="fresh-btn" data-action="fresh-start">↺ Clear all streaks</button>
+  </div>`;
+
   screenEl.innerHTML = html;
 }
 
@@ -989,18 +1020,19 @@ function celebrate(){
 /* ---------- Sheet (add / edit habit) ---------- */
 const sheetEl = document.getElementById("sheet");
 const scrimEl = document.getElementById("scrim");
-let sheet = { open:false, mode:"add", id:null, type:"minutes", image:null };
+let sheet = { open:false, mode:"add", id:null, type:"minutes", image:null, puzzleLen:30 };
 
 function openSheet(mode, habit){
   sheet.open=true; sheet.mode=mode;
   if(mode==="edit" && habit){
-    sheet.id=habit.id; sheet.type=habit.type; sheet.image=habit.image||null;
+    sheet.id=habit.id; sheet.type=habit.type; sheet.image=habit.image||null; sheet.puzzleLen=puzzleLen(habit);
   } else {
-    sheet.id=null; sheet.type="minutes"; sheet.image=null;
+    sheet.id=null; sheet.type="minutes"; sheet.image=null; sheet.puzzleLen=30;
   }
   sheetEl.innerHTML = sheetMarkup(habit);
   requestAnimationFrame(()=>{ scrimEl.classList.add("open"); sheetEl.classList.add("open"); });
   updateSheetType(sheet.type);
+  syncPuzzleField();
   updateSheetSave();
 }
 function closeSheet(){
@@ -1055,6 +1087,13 @@ function sheetMarkup(h){
       </div>
     </div>
 
+    <div class="field cond" id="cond-puzzle">
+      <label>Puzzle length <span class="hint">- days of an unbroken streak to reveal the whole picture</span></label>
+      <div class="seg nums" id="segLen">
+        ${PUZZLE_LENGTHS.map(n=>`<button data-action="pick-len" data-len="${n}">${n}</button>`).join("")}
+      </div>
+    </div>
+
     <div class="sheet-actions">
       <button class="btn-cancel" data-action="close-sheet">Cancel</button>
       <button class="btn-primary" id="saveBtn" data-action="save-habit">${sheet.mode==="edit"?"Save changes":"Add habit"}</button>
@@ -1073,6 +1112,14 @@ function updateSheetSave(){
   const nm=sheetEl.querySelector("#hname"); const btn=sheetEl.querySelector("#saveBtn");
   if(nm&&btn) btn.disabled = nm.value.trim().length===0;
 }
+/* the puzzle length only matters once there's a picture to reveal */
+function syncPuzzleField(){
+  const f=sheetEl.querySelector("#cond-puzzle");
+  if(!f) return;
+  f.classList.toggle("show", !!sheet.image);
+  f.querySelectorAll("#segLen button").forEach(b=>
+    b.classList.toggle("active", Number(b.dataset.len)===sheet.puzzleLen));
+}
 function refreshImgDrop(){
   const wrap=sheetEl.querySelector("#imgPrevWrap"); const txt=sheetEl.querySelector("#imgTxt");
   const pick=sheetEl.querySelector('[data-action="pick-image"]');
@@ -1086,6 +1133,7 @@ function refreshImgDrop(){
     const rm=document.createElement("button"); rm.className="rm"; rm.dataset.action="remove-image"; rm.textContent="Remove";
     drop.appendChild(rm);
   } else if(!sheet.image && existingRm){ existingRm.remove(); }
+  syncPuzzleField();
 }
 
 function saveHabit(){
@@ -1100,17 +1148,19 @@ function saveHabit(){
     const h=state.habits.find(x=>x.id===sheet.id);
     if(h){
       const imgChanged = (sheet.image||undefined) !== h.image;
+      const lenChanged = puzzleLen(h) !== sheet.puzzleLen;
       h.name=name; h.type=sheet.type; h.image=sheet.image||undefined; h.goalMin=goalMin; h.targetTime=targetTime;
-      if(imgChanged){                    // a new photo starts a fresh 30-day puzzle
+      h.puzzleLen=sheet.puzzleLen;
+      if(imgChanged){                    // a new photo starts a fresh campaign
         if(h.image) h.puzzleStart=todayStr(); else delete h.puzzleStart;
         delete h.puzzleDone;
-        prevPuzzleCounts.delete(h.id);
       }
+      if(imgChanged || lenChanged) prevPuzzleCounts.delete(h.id);   // tiles reshuffle; skip the reveal animation
     }
   } else {
     const nh={
       id: "h"+Date.now()+Math.floor(Math.random()*1000),
-      name, type:sheet.type, image:sheet.image||undefined, goalMin, targetTime
+      name, type:sheet.type, image:sheet.image||undefined, goalMin, targetTime, puzzleLen:sheet.puzzleLen
     };
     if(nh.image) nh.puzzleStart=todayStr();
     state.habits.push(nh);
@@ -1232,6 +1282,7 @@ document.addEventListener("click", e=>{
     }
 
     case "pick-type": updateSheetType(t.dataset.type); break;
+    case "pick-len": sheet.puzzleLen=Number(t.dataset.len)||30; syncPuzzleField(); break;
     case "pick-image": imgInput.click(); break;
     case "remove-image": sheet.image=null; refreshImgDrop(); break;
     case "save-habit": saveHabit(); break;
@@ -1239,6 +1290,18 @@ document.addEventListener("click", e=>{
 
     case "export": exportData(); break;
     case "import": importInput.click(); break;
+    case "fresh-start":
+      if(confirm("Clear ALL tracking data? Every log, streak, and puzzle resets to zero. Your habits and their pictures are kept.\n\nThis cannot be undone. If you might want the old history someday, tap Export backup first.")){
+        state.logs = {};
+        state.habits.forEach(h=>{
+          if(h.image) h.puzzleStart = todayStr();   // new puzzle campaign starts now
+          delete h.puzzleDone;
+        });
+        prevPuzzleCounts.clear();
+        lastAllDone = false;
+        persist(); render();
+      }
+      break;
 
     case "period": trendDays=Number(t.dataset.days)||30; render(); break;
     case "set-theme": applyTheme(t.dataset.theme); persist(); render(); break;
