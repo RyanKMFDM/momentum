@@ -451,8 +451,9 @@ const Store = {
 };
 
 /* ---------- State ---------- */
-let state = { habits: [], logs: {}, prefs: { tipDismissed: false, theme: "dark" } };
-let viewed = new Date();          // date currently shown on Today
+let state = { habits: [], logs: {}, prefs: { tipDismissed: false, theme: "dark", dayStart: 0 } };
+let viewed = new Date();          // date currently shown on Today (reset to logical today on init)
+let lastKnownToday = null;        // to notice the rollover while the app sits open
 let activeTab = "today";
 let trendDays = 30;               // window for the Trends tab
 let lastAllDone = false;          // to detect the 0→100% transition
@@ -469,12 +470,27 @@ function dstr(d){ return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDa
 function parseD(s){ const [y,m,dd]=s.split("-").map(Number); return new Date(y,m-1,dd); }
 function addDays(d,n){ const x=new Date(d); x.setDate(x.getDate()+n); return x; }
 function sameDay(a,b){ return dstr(a)===dstr(b); }
-const todayStr = () => dstr(new Date());
+/* Day rollover: before this hour, yesterday is still running. 0 = plain midnight. */
+const DAY_STARTS = [0,1,2,3,4];
+function dayStartHour(){
+  const v = Math.floor(Number(state.prefs.dayStart));
+  return DAY_STARTS.includes(v) ? v : 0;
+}
+function logicalNow(){
+  const d = new Date();
+  d.setHours(d.getHours() - dayStartHour());   // negative hours roll the date back
+  return d;
+}
+const todayStr = () => dstr(logicalNow());
+function todayDate(){ return parseD(todayStr()); }
+// true during the borrowed hours after midnight, when the day hasn't turned over yet
+function inGrace(){ return dayStartHour()>0 && new Date().getHours() < dayStartHour(); }
+function hourLabel(h){ return (h===0?12:h)+" AM"; }
 function niceDate(d){
   return d.toLocaleDateString(undefined,{weekday:"long",month:"short",day:"numeric"});
 }
 function relLabel(d){
-  const t=new Date();
+  const t=todayDate();
   if(sameDay(d,t)) return "Today";
   if(sameDay(d,addDays(t,-1))) return "Yesterday";
   if(sameDay(d,addDays(t,1))) return "Tomorrow";
@@ -515,7 +531,7 @@ function streakFor(habit, endStr){
 }
 function last7(habit, endStr){
   const out=[]; const end=parseD(endStr);
-  for(let i=6;i>=0;i--){ const d=addDays(end,-i); out.push({ done:isDone(habit,dstr(d)), today:sameDay(d,new Date()) }); }
+  for(let i=6;i>=0;i--){ const d=addDays(end,-i); out.push({ done:isDone(habit,dstr(d)), today:sameDay(d,todayDate()) }); }
   return out;
 }
 /* ---------- Puzzle reveal (streak-bound, goal-agnostic) ---------- */
@@ -549,6 +565,39 @@ function puzzleStreak(habit, endStr){
   while(count<cap && didAnything(habit, dstr(d)) && (!start || d>=start)){ count++; d=addDays(d,-1); }
   return count;
 }
+
+/* What a missed day costs: the whole picture, or a single tile. */
+const MISS_MODES = {
+  reset: { ic:"↺", label:"Start over", tag:"reset on a miss" },
+  chip:  { ic:"−1", label:"Lose a tile", tag:"−1 tile per miss" }
+};
+function missMode(h){ return h.missMode==="chip" ? "chip" : "reset"; }
+
+function firstLoggedDay(habit){
+  let best=null;
+  for(const d in state.logs){
+    if(state.logs[d] && state.logs[d][habit.id]!==undefined && (best===null || d<best)) best=d;
+  }
+  return best;
+}
+// Running tally: +1 for a day shown up, -1 for a day missed, clamped to the grid.
+function puzzleTally(habit, endStr){
+  const cap = puzzleLen(habit);
+  const startStr = habit.puzzleStart || firstLoggedDay(habit);
+  if(!startStr || startStr>endStr) return 0;
+  const end = parseD(endStr);
+  let count=0, d=parseD(startStr);
+  while(d<=end){
+    const s=dstr(d);
+    if(didAnything(habit,s)) count=Math.min(cap,count+1);
+    else if(s!==endStr) count=Math.max(0,count-1);   // the day on screen isn't a miss until it's over
+    d=addDays(d,1);
+  }
+  return count;
+}
+function puzzleCount(habit, endStr){
+  return missMode(habit)==="chip" ? puzzleTally(habit,endStr) : puzzleStreak(habit,endStr);
+}
 // Stable scattered reveal order, seeded from the habit id.
 function tileOrder(id, n){
   let h=2166136261;
@@ -564,7 +613,7 @@ function puzzlePanel(h, dayStr){
   const n = puzzleLen(h);
   const {cols,rows} = gridFor(n);
   const done = !!h.puzzleDone;
-  const count = done ? n : puzzleStreak(h, dayStr);
+  const count = done ? n : puzzleCount(h, dayStr);
   const order = tileOrder(h.id, n);
   const revealed = new Set(order.slice(0,count));
   const prev = prevPuzzleCounts.get(h.id);
@@ -630,14 +679,16 @@ function render(){
 
 function renderToday(){
   const dayStr = dstr(viewed);
-  const isToday = sameDay(viewed, new Date());
-  const canForward = !isToday && viewed < new Date();
+  const isToday = sameDay(viewed, todayDate());
+  const canForward = !isToday && viewed < todayDate();
+  // during the borrowed hours, say so, or the date on screen looks like a bug
+  const dayLabel = relLabel(viewed) + (isToday && inGrace() ? ` · ends ${hourLabel(dayStartHour())}` : "");
   let html = "";
 
   html += `<div class="datebar">
     <button class="arrow" data-action="prev-day" aria-label="Previous day">‹</button>
     <div class="datehead">
-      <div class="d1">${esc(relLabel(viewed))}</div>
+      <div class="d1">${esc(dayLabel)}</div>
       <div class="d2">${esc(niceDate(viewed))}</div>
       <button class="today-btn" data-action="go-today" ${isToday?"hidden":""}>Jump to today</button>
     </div>
@@ -688,7 +739,7 @@ function renderToday(){
   // puzzle completion locks in: a later broken streak can't undo a finished picture
   let puzzleJustDone = false;
   state.habits.forEach(h=>{
-    if(h.image && !h.puzzleDone && puzzleStreak(h, dayStr)>=puzzleLen(h)){ h.puzzleDone=dayStr; puzzleJustDone=true; }
+    if(h.image && !h.puzzleDone && puzzleCount(h, dayStr)>=puzzleLen(h)){ h.puzzleDone=dayStr; puzzleJustDone=true; }
   });
   if(puzzleJustDone){
     persist();
@@ -782,7 +833,7 @@ function emptyState(){
 
 /* ---------- Trends tab ---------- */
 function lastNDates(n){
-  const out=[], e=new Date();
+  const out=[], e=todayDate();
   for(let i=n-1;i>=0;i--) out.push(dstr(addDays(e,-i)));
   return out;
 }
@@ -951,7 +1002,7 @@ function renderHabits(){
       let tag = meta.label;
       if(h.type==="minutes" && h.goalMin) tag += ` · goal ${minutesToClock(h.goalMin)}`;
       if(h.type==="time" && h.targetTime) tag += ` · by ${fmtTime12(h.targetTime)}`;
-      if(h.image) tag += ` · puzzle ${puzzleLen(h)}d`;
+      if(h.image) tag += ` · puzzle ${puzzleLen(h)}d · ${MISS_MODES[missMode(h)].tag}`;
       html += `<div class="manage-item">
         ${thumbFor(h)}
         <div class="mi-body">
@@ -977,6 +1028,15 @@ function renderHabits(){
     <div class="theme-seg">
       <button data-action="set-theme" data-theme="dark" class="${th==="dark"?"active":""}"><span class="ic">🌙</span> Dark</button>
       <button data-action="set-theme" data-theme="light" class="${th==="light"?"active":""}"><span class="ic">☀️</span> Light</button>
+    </div>
+  </div>`;
+
+  const ds = dayStartHour();
+  html += `<div class="datacard">
+    <h2>End of day</h2>
+    <p>When one day hands off to the next. Set it past midnight and a late session still counts toward the day you started${ds>0?`, so ${hourLabel(ds)} closes the books instead of midnight`:""}.</p>
+    <div class="seg nums" id="segDayStart">
+      ${DAY_STARTS.map(h=>`<button data-action="set-daystart" data-hour="${h}" class="${ds===h?"active":""}">${hourLabel(h)}</button>`).join("")}
     </div>
   </div>`;
 
@@ -1020,14 +1080,15 @@ function celebrate(){
 /* ---------- Sheet (add / edit habit) ---------- */
 const sheetEl = document.getElementById("sheet");
 const scrimEl = document.getElementById("scrim");
-let sheet = { open:false, mode:"add", id:null, type:"minutes", image:null, puzzleLen:30 };
+let sheet = { open:false, mode:"add", id:null, type:"minutes", image:null, puzzleLen:30, missMode:"reset" };
 
 function openSheet(mode, habit){
   sheet.open=true; sheet.mode=mode;
   if(mode==="edit" && habit){
     sheet.id=habit.id; sheet.type=habit.type; sheet.image=habit.image||null; sheet.puzzleLen=puzzleLen(habit);
+    sheet.missMode=missMode(habit);
   } else {
-    sheet.id=null; sheet.type="minutes"; sheet.image=null; sheet.puzzleLen=30;
+    sheet.id=null; sheet.type="minutes"; sheet.image=null; sheet.puzzleLen=30; sheet.missMode="reset";
   }
   sheetEl.innerHTML = sheetMarkup(habit);
   requestAnimationFrame(()=>{ scrimEl.classList.add("open"); sheetEl.classList.add("open"); });
@@ -1088,9 +1149,19 @@ function sheetMarkup(h){
     </div>
 
     <div class="field cond" id="cond-puzzle">
-      <label>Puzzle length <span class="hint">- days of an unbroken streak to reveal the whole picture</span></label>
+      <label>Puzzle length <span class="hint">- days of showing up to reveal the whole picture</span></label>
       <div class="seg nums" id="segLen">
         ${PUZZLE_LENGTHS.map(n=>`<button data-action="pick-len" data-len="${n}">${n}</button>`).join("")}
+      </div>
+    </div>
+
+    <div class="field cond" id="cond-miss">
+      <label>If you miss a day <span class="hint">- what it costs you</span></label>
+      <div class="seg" id="segMiss">
+        ${Object.entries(MISS_MODES).map(([k,m])=>`
+          <button data-action="pick-miss" data-miss="${k}">
+            <span class="ic">${m.ic}</span>${m.label}
+          </button>`).join("")}
       </div>
     </div>
 
@@ -1112,13 +1183,19 @@ function updateSheetSave(){
   const nm=sheetEl.querySelector("#hname"); const btn=sheetEl.querySelector("#saveBtn");
   if(nm&&btn) btn.disabled = nm.value.trim().length===0;
 }
-/* the puzzle length only matters once there's a picture to reveal */
+/* the puzzle settings only matter once there's a picture to reveal */
 function syncPuzzleField(){
   const f=sheetEl.querySelector("#cond-puzzle");
+  const m=sheetEl.querySelector("#cond-miss");
   if(!f) return;
   f.classList.toggle("show", !!sheet.image);
   f.querySelectorAll("#segLen button").forEach(b=>
     b.classList.toggle("active", Number(b.dataset.len)===sheet.puzzleLen));
+  if(m){
+    m.classList.toggle("show", !!sheet.image);
+    m.querySelectorAll("#segMiss button").forEach(b=>
+      b.classList.toggle("active", b.dataset.miss===sheet.missMode));
+  }
 }
 function refreshImgDrop(){
   const wrap=sheetEl.querySelector("#imgPrevWrap"); const txt=sheetEl.querySelector("#imgTxt");
@@ -1149,18 +1226,20 @@ function saveHabit(){
     if(h){
       const imgChanged = (sheet.image||undefined) !== h.image;
       const lenChanged = puzzleLen(h) !== sheet.puzzleLen;
+      const missChanged = missMode(h) !== sheet.missMode;
       h.name=name; h.type=sheet.type; h.image=sheet.image||undefined; h.goalMin=goalMin; h.targetTime=targetTime;
-      h.puzzleLen=sheet.puzzleLen;
+      h.puzzleLen=sheet.puzzleLen; h.missMode=sheet.missMode;
       if(imgChanged){                    // a new photo starts a fresh campaign
         if(h.image) h.puzzleStart=todayStr(); else delete h.puzzleStart;
         delete h.puzzleDone;
       }
-      if(imgChanged || lenChanged) prevPuzzleCounts.delete(h.id);   // tiles reshuffle; skip the reveal animation
+      if(imgChanged || lenChanged || missChanged) prevPuzzleCounts.delete(h.id);   // count jumps; skip the reveal animation
     }
   } else {
     const nh={
       id: "h"+Date.now()+Math.floor(Math.random()*1000),
-      name, type:sheet.type, image:sheet.image||undefined, goalMin, targetTime, puzzleLen:sheet.puzzleLen
+      name, type:sheet.type, image:sheet.image||undefined, goalMin, targetTime,
+      puzzleLen:sheet.puzzleLen, missMode:sheet.missMode
     };
     if(nh.image) nh.puzzleStart=todayStr();
     state.habits.push(nh);
@@ -1239,8 +1318,8 @@ document.addEventListener("click", e=>{
   switch(a){
     case "tab": activeTab=t.dataset.tab; render(); break;
     case "prev-day": viewed=addDays(viewed,-1); render(); break;
-    case "next-day": if(viewed<new Date()){ viewed=addDays(viewed,1); render(); } break;
-    case "go-today": viewed=new Date(); render(); break;
+    case "next-day": if(viewed<todayDate()){ viewed=addDays(viewed,1); render(); } break;
+    case "go-today": viewed=todayDate(); render(); break;
     case "dismiss-tip": state.prefs.tipDismissed=true; persist(); render(); break;
 
     case "set-min":{
@@ -1283,6 +1362,7 @@ document.addEventListener("click", e=>{
 
     case "pick-type": updateSheetType(t.dataset.type); break;
     case "pick-len": sheet.puzzleLen=Number(t.dataset.len)||30; syncPuzzleField(); break;
+    case "pick-miss": sheet.missMode = t.dataset.miss==="chip" ? "chip" : "reset"; syncPuzzleField(); break;
     case "pick-image": imgInput.click(); break;
     case "remove-image": sheet.image=null; refreshImgDrop(); break;
     case "save-habit": saveHabit(); break;
@@ -1305,6 +1385,14 @@ document.addEventListener("click", e=>{
 
     case "period": trendDays=Number(t.dataset.days)||30; render(); break;
     case "set-theme": applyTheme(t.dataset.theme); persist(); render(); break;
+    case "set-daystart":{
+      const wasToday = sameDay(viewed, todayDate());
+      state.prefs.dayStart = Number(t.dataset.hour)||0;
+      if(wasToday) viewed = todayDate();      // the rollover may have just moved "today"
+      lastKnownToday = todayStr();
+      persist(); render();
+      break;
+    }
   }
 });
 
@@ -1332,11 +1420,23 @@ function vibrateTick(){ try{ navigator.vibrate && navigator.vibrate(10); }catch(
   if(loaded){
     state.habits = Array.isArray(loaded.habits)?loaded.habits:[];
     state.logs = (loaded.logs && typeof loaded.logs==="object")?loaded.logs:{};
-    state.prefs = Object.assign({tipDismissed:false, theme:"dark"}, loaded.prefs||{});
+    state.prefs = Object.assign({tipDismissed:false, theme:"dark", dayStart:0}, loaded.prefs||{});
   }
   applyTheme(state.prefs.theme || "dark");
+  viewed = todayDate();
+  lastKnownToday = todayStr();
   render();
 })();
+
+// The app usually resumes rather than reloads, so catch the rollover on the way back in.
+document.addEventListener("visibilitychange", ()=>{
+  if(document.visibilityState!=="visible" || lastKnownToday===null) return;
+  const now = todayStr();
+  if(now===lastKnownToday) return;
+  if(dstr(viewed)===lastKnownToday) viewed = todayDate();   // follow the day forward if we were on it
+  lastKnownToday = now;
+  render();
+});
 </script>
 <script>
 /* ---------- PWA: offline cache + home-screen install ---------- */
